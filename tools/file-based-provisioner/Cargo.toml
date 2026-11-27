@@ -1,0 +1,15 @@
+[package]
+name = "robot-image-tui"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "robot-image-tui"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = "0.26"
+ratatui = "0.20"
+
+[workspace]
+members = ["provisioner"]

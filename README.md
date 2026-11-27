@@ -1,159 +1,64 @@
 # Robot Image Builder
 
-Build custom Yocto-based Linux images for robot companion computers.
-Originally built for provisioning TurtleBot3 robots in a swarm; generalised to
-support any single-board computer (Raspberry Pi, Jetson, etc.).
+Rust based image factory and first boot provisioner for robot companion
+computers. It builds unattended Ubuntu 24.04.5 Server images for Raspberry Pi
+4 and 5, with ROS 2 Jazzy profiles for TurtleBot3 Burger and Waffle, UAV
+(ArduPilot), and UGV (ArduRover).
 
-**Please send any feedback or questions to Toby Godfrey ([t.godfrey@soton.ac.uk](mailto:t.godfrey@soton.ac.uk)).**
+## Build and configure
 
-## Prerequisites
+Host requirements: `just`, Rust/Cargo with the `aarch64-unknown-linux-gnu`
+target, either `aarch64-linux-gnu-gcc` or Zig, `age`, `ssh-keygen`, `curl`,
+`sha256sum`, `xz`, `bmaptool`, `sfdisk`, and `mtools`.
 
-- Ubuntu 22.04 or 24.04 (other supported distros: Fedora, Debian, openSUSE)
-- ~50-100GB free disk space
-- 8GB+ RAM recommended
-
-### Install host packages
-
-```bash
-sudo apt install gawk wget git diffstat unzip texinfo gcc build-essential \
-    chrpath socat cpio python3 python3-pip python3-pexpect python3-git \
-    python3-jinja2 python3-subunit xz-utils debianutils iputils-ping \
-    libacl1 liblz4-tool file locales zstd
-
-sudo locale-gen en_US.UTF-8
+```sh
+just build
+just tui
 ```
 
-## Quick Start (kas + build wrapper)
+Use the full-screen TUI to select a profile and Pi model, set WiFi and the
+reusable Tailscale auth key, set the robot login password, and configure
+packages and robot features. Press `s` to save a named config and `l` to load
+one. Encrypted configs live in
+`configs/private/robot-configs/` and use the host's `~/.ssh/id_ed25519` (or
+`id_rsa`) key pair. Set `ROBOT_IMAGE_SSH_KEY` to choose another private key.
+Keep that private key backed up; the encrypted configs cannot be recovered
+without it.
 
-Install kas (e.g., `pip install kas`) and ensure git, python3 are available.
+## Build an image
 
-**Generate local.conf and build (recommended):**
-```bash
-./build.sh --config configs/kas/build-config.yml --machine raspberrypi4-64
+Press `b` in the TUI to build using the current settings. Or build a saved
+config directly:
+
+```sh
+just image ugv-ardurover
 ```
 
-**Build the UAV image (includes MAVLink Router):**
-```bash
-./build.sh --config configs/kas/uav.yml --machine raspberrypi4-64
+Each image is written under `output/<config-name>/` as a compressed `.img.xz`
+with a per-image build log alongside it. The
+builder verifies Ubuntu's published SHA256SUMS (using its local cached copy if
+the checksum host is temporarily unreachable), injects cloud-init network and
+provisioning files into the image, and cross-compiles a Rust first boot
+provisioner for ARM64.
+
+Flash the compressed image with a full write:
+
+```sh
+sudo bmaptool copy --nobmap \
+  output/ugv-ardurover/robot-ubuntu-24.04.5-pi5-ugv.img.xz /dev/sdX
 ```
 
-**Preview generated conf only:**
-```bash
-./build.sh --config configs/kas/build-config.yml --machine raspberrypi4-64 --dry-run
-```
+Replace `/dev/sdX` with the robot's SD card device. `bmaptool` decompresses the
+image while copying. The full write ensures zero-filled filesystem sectors
+replace stale data on reused media.
 
-**Interactive TUI (ratatui) to pick profile/options and export/build:**
-```bash
-# Build and install the TUI binary to repo root
-cd tools/kas-tui && ./install_and_place.sh
+On first boot the robot joins WiFi, derives its hostname from the WLAN MAC
+address, brings up SSH, refreshes apt metadata, then joins Tailscale before
+installing packages or the selected robot stack. The configured robot account
+accepts SSH password login and has passwordless `sudo`.
 
-# Run the TUI binary from repo root
-./builder-tui --profile turtlebot3 --export --machine raspberrypi4-64
-# or run in interactive mode (no --export) to use the full UI
-```
-
-
-
-## Configuration (kas)
-
-The project now uses kas workspace configs in configs/kas/. Use the build wrapper
-to generate conf/local.conf from conf/local.conf.template and run kas.
-
-- configs/kas/generic.yml  — base kas workspace (poky, meta-openembedded, meta-raspberrypi, meta-robot)
-- configs/kas/uav.yml — UAV profile; installs MAVLink Router by default
-- configs/kas/turtlebot3.yml — includes generic.yml and adds meta-ros
-- The generic profile builds `robot-image` without MAVLink Router, TurtleBot3, or OpenCR.
-- The UAV profile builds `robot-image` with MAVLink Router.
-- The TurtleBot3 profile builds `robot-image-ros`; OpenCR is enabled for that
-  profile and can be disabled with `--opencr-enabled 0`.
-- conf/local.conf.template — template; build.sh fills values and writes conf/local.conf
-- tools/kas-tui — interactive TUI (ratatui) to pick profile, machine, extras, and export/build
-
-### Included companion-computer packages
-
-The default general-purpose companion image includes:
-
-- Developer toolchain: `cargo`, `rust`, `gcc`, `g++`, `clang`, `cmake`
-- Python stack: `python3`, `python3-pip`, `python3-venv`, plus `python`/`pip` symlinks
-- MAVLink: `mavlink-router` is installed in the UAV profile
-- Research utilities: `git`, `curl`, `wget`, `htop`, `tmux`, `net-tools`, `iproute2`, `usbutils`, `i2c-tools`, `vim-tiny`, `rsync`, `ca-certificates`, `iw`
-- Network/VPN: `tailscale`, SSH server, WiFi/netplan setup
-
-All images add `$HOME/.local/bin` to the login-shell `PATH`, so user-installed
-Python command-line tools such as Meson are available without extra setup.
-
-These groups can be enabled or disabled independently in the TUI or via `build.sh` flags:
-
-- `--dev-tools-enabled 0|1`
-- `--python-tools-enabled 0|1`
-- `--research-tools-enabled 0|1`
-
-Legacy TOML-based configs and the toml2conf tool have been removed. If you
-relied on previous TOML configs, re-create the equivalent options using the
-TUI or by editing conf/local.conf.template and configs/kas/*.yml.
-
-## Output
-
-- `output/<image-name>-<hash>/<image-name>.wic` — raw disk image
-- `output/<image-name>-<hash>/<image-name>.wic.bmap` — block map
-
-### Flashing
-
-```bash
-# Using bmaptool (recommended)
-sudo bmaptool copy output/<image-name>-<hash>/<image-name>.wic /dev/sdX
-
-# Using dd
-sudo dd if=output/<image-name>-<hash>/<image-name>.wic of=/dev/sdX status=progress
-```
-
-**MAKE SURE YOU SELECT THE CORRECT DRIVE.**
-
-## First Boot
-
-On first boot, one-shot services run (each gated by a `.setup_*` marker file):
-
-- **Hostname** — set to `<prefix>-<3 MAC octets>` (e.g. `tb3-ab-cd-ef`)
-- **WiFi** — configured via netplan from stored JSON
-- **Firewall** — SSH port opened in UFW
-- **Tailscale** — prompted for auth key if not configured
-- **Camera** — GPU memory configured (if enabled)
-- **OpenCR** — motor controller firmware flashed (TurtleBot3 only)
-
-Re-run any service by recreating its marker file and rebooting:
-```bash
-touch /home/robot/.setup_hostname
-sudo reboot
-```
-
-## Architecture
-
-```
-layers/meta-robot/          # Custom Yocto layer
-├── classes/                # Shared image classes
-├── recipes-core/           # Core recipes (user, config, first-boot)
-├── recipes-robot/          # Robot-specific recipes (turtlebot3)
-├── recipes-connectivity/   # Network/VPN recipes
-└── wic/                    # Disk layout templates
-
-tools/toml2conf/            # Rust: TOML → local.conf translator
-configs/                    # Robot build configurations
-scripts/                    # Workspace setup scripts
-conf/                       # Shared Yocto build settings
-```
-
-### Adding a New Robot
-
-1. Create `layers/meta-robot/recipes-robot/<type>/` directory
-2. Add recipes for robot-specific packages
-3. Add first-boot scripts to `robot-firstboot` if needed
-4. Set `[robot] type = "<type>"` in your TOML config
-5. Build with `bitbake robot-image` or `bitbake robot-image-ros`
-
-## Build Time
-
-First build: **4-8 hours** (downloading and compiling from source).
-Subsequent builds: **15-30 minutes** (with sstate-cache).
-
-Yocto builds from source, not from pre-built packages. This gives full
-control over the system but requires patience on first builds.
+Provisioning is split into small steps with completion markers under
+`/var/lib/robot-provision/steps/`. A failed step is recorded in
+`bootstrap-pending-steps` or `packages-pending-steps`; systemd retries pending
+steps after a delay while skipping steps that already succeeded. The log
+includes `df -h /` and `lsblk` output to help diagnose disk-full failures.

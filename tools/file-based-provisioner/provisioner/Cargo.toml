@@ -1,0 +1,8 @@
+[package]
+name = "robot-provisioner"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "robot-provisioner"
+path = "src/main.rs"
