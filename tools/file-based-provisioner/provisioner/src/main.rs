@@ -934,6 +934,19 @@ fn configure_user(cfg: &mut HashMap<String, String>) -> io::Result<String> {
             .args(["-R", &format!("{user}:{user}"), &dir])
             .status();
     }
+    // Cloud-init may have created the account without a usable home directory,
+    // or a previous provisioning attempt may have removed it. Make sure the
+    // robot account always has a home directory with the default skeleton.
+    let home = format!("/home/{}", user);
+    if !Path::new(&home).exists() {
+        fs::create_dir_all(&home)?;
+        let _ = Command::new("cp")
+            .args(["-a", "/etc/skel/.", &home])
+            .status();
+    }
+    let _ = Command::new("chown")
+        .args(["-R", &format!("{}:{}", user, user), &home])
+        .status();
     Ok(user)
 }
 
@@ -1049,6 +1062,14 @@ fn cleanup_seed() {
     ] {
         let _ = fs::remove_file(Path::new("/var/lib/cloud/instance").join(file));
     }
+    // The NoCloud seed is removed above. Stop cloud-init from regenerating a
+    // conflicting 50-cloud-init.yaml on a later boot; robot WiFi persists in
+    // /etc/netplan/99-robot-wifi.yaml.
+    let _ = write(
+        "/etc/cloud/cloud.cfg.d/99-disable-network-config.cfg",
+        "network:\n  config: disabled\n",
+        0o644,
+    );
 }
 
 fn provision() -> io::Result<()> {
@@ -1131,6 +1152,25 @@ fn provision_packages() -> io::Result<()> {
     steps.run("network", &[], || {
         persist_wifi_config(&cfg)?;
         if Path::new("/etc/netplan").exists() {
+            // Cloud-init's generated 50-cloud-init.yaml can define wlan0 as an
+            // ethernet interface (especially on its fallback regeneration). That
+            // conflicts with 99-robot-wifi.yaml, which defines wlan0 as wifi, and
+            // makes netplan generate fail on every later boot. Remove the stale
+            // cloud-init file once WiFi is configured and keep a small ethernet
+            // fallback so wired-only robots still get an address.
+            let wifi_count = get(&cfg, "WIFI_COUNT", "0")
+                .parse::<usize>()
+                .unwrap_or(0);
+            if wifi_count > 0 {
+                let _ = fs::remove_file("/etc/netplan/50-cloud-init.yaml");
+                if Path::new("/sys/class/net/eth0").exists() {
+                    write(
+                        "/etc/netplan/97-robot-ethernet.yaml",
+                        "network:\n  version: 2\n  ethernets:\n    eth0:\n      dhcp4: true\n      optional: true\n",
+                        0o600,
+                    )?;
+                }
+            }
             run("netplan", &["generate"])?;
             run("netplan", &["apply"])?;
         }
